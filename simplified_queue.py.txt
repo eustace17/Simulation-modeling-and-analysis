@@ -1,0 +1,314 @@
+import math
+import random
+
+# =============================================================================
+# CONSTANTS & GLOBAL STATE
+# =============================================================================
+
+# Server states (like C code macros)
+BUSY = 1
+IDLE = 0
+
+Q_LIMIT = 100  # Maximum queue length (safety check, like in C)
+
+# -----------------------------------------------------------------------------
+# SIMULATION STATE VARIABLES
+# -----------------------------------------------------------------------------
+
+sim_time = 0.0          # Simulation clock → current "time" in the system
+server_status = IDLE    # Server state: 0 = idle, 1 = busy
+num_in_q = 0            # Number of customers waiting in queue
+time_last_event = 0.0   # Time of the previous event (used for statistics)
+next_event_type = 0     # 1 = arrival event, 2 = departure event
+
+# -----------------------------------------------------------------------------
+# STATISTICAL ACCUMULATORS (FOR PERFORMANCE METRICS)
+# -----------------------------------------------------------------------------
+
+num_custs_delayed = 0   # Number of customers who have completed service
+total_of_delays = 0.0   # Sum of all customer waiting times
+
+# These two store "areas under curves"
+# → used to compute averages later
+area_num_in_q = 0.0         # Area under Q(t): queue length over time
+area_server_status = 0.0    # Area under B(t): server busy over time
+
+# -----------------------------------------------------------------------------
+# EVENT LIST (THE CORE OF DISCRETE EVENT SIMULATION)
+# -----------------------------------------------------------------------------
+
+# Index 0 → next arrival time
+# Index 1 → next departure time
+time_next_event = [0.0, float('inf')]
+
+# Queue storing arrival times of waiting customers
+# → used to compute delay later
+time_arrival = []
+
+# -----------------------------------------------------------------------------
+# INPUT PARAMETERS (can be read from file in real case)
+# -----------------------------------------------------------------------------
+
+mean_interarrival = 1.0      # Average time between arrivals
+mean_service = 0.5           # Average service time
+num_delays_required = 1000   # Stop condition
+
+# =============================================================================
+# RANDOM NUMBER GENERATOR
+# =============================================================================
+
+def expon(mean):
+    """
+    Generates an exponential random variable.
+    
+    Why?
+    → In queueing theory, arrivals and service times are often modeled
+      as exponential distributions.
+    
+    Formula:
+        X = -mean * ln(U)
+    where U ~ Uniform(0,1)
+    """
+    return -mean * math.log(random.random())
+
+# =============================================================================
+# INITIALIZATION FUNCTION
+# =============================================================================
+
+def initialize():
+    """
+    Sets the system to its starting state before simulation begins.
+    
+    Conceptually:
+    → Empty system
+    → Idle server
+    → First arrival scheduled
+    """
+
+    global sim_time, server_status, num_in_q, time_last_event
+    global num_custs_delayed, total_of_delays
+    global area_num_in_q, area_server_status, time_next_event
+
+    # Start simulation clock at time 0
+    sim_time = 0.0
+
+    # System starts empty
+    server_status = IDLE
+    num_in_q = 0
+
+    # No previous events yet
+    time_last_event = 0.0
+
+    # Reset statistics
+    num_custs_delayed = 0
+    total_of_delays = 0.0
+    area_num_in_q = 0.0
+    area_server_status = 0.0
+
+    # Schedule FIRST ARRIVAL
+    time_next_event[0] = sim_time + expon(mean_interarrival)
+
+    # No departure yet → set to infinity (removes it from consideration)
+    time_next_event[1] = float('inf')
+
+# =============================================================================
+# TIMING FUNCTION (THE "BRAIN" OF THE SIMULATION)
+# =============================================================================
+
+def timing():
+    """
+    Determines the next event and advances the simulation clock.
+    
+    Key idea:
+    → The simulation DOES NOT move time step-by-step
+    → It JUMPS directly to the next event
+    """
+
+    global sim_time, next_event_type
+
+    min_time_next_event = float('inf')
+    next_event_type = 0
+
+    # Scan event list to find earliest event
+    for i in range(len(time_next_event)):
+        if time_next_event[i] < min_time_next_event:
+            min_time_next_event = time_next_event[i]
+            next_event_type = i + 1  # 1 = arrival, 2 = departure
+
+    # Safety check (should never happen in normal operation)
+    if next_event_type == 0:
+        print(f"Error: Event list empty at time {sim_time}")
+        exit(1)
+
+    # Advance simulation clock
+    sim_time = min_time_next_event
+
+# =============================================================================
+# UPDATE STATISTICS FUNCTION
+# =============================================================================
+
+def update_time_avg_stats():
+    """
+    Updates statistical accumulators.
+    
+    CRITICAL IDEA:
+    → We compute averages using AREA under curves
+    
+    Why?
+    → We don't track every moment in time
+    → Instead, we track how long the system stayed in each state
+    """
+
+    global area_num_in_q, area_server_status, time_last_event
+
+    # Time since last event
+    time_since_last_event = sim_time - time_last_event
+
+    # Update last event time
+    time_last_event = sim_time
+
+    # IMPORTANT:
+    # Use OLD values (before current event changes them)
+    area_num_in_q += num_in_q * time_since_last_event
+    area_server_status += server_status * time_since_last_event
+
+# =============================================================================
+# ARRIVAL EVENT FUNCTION
+# =============================================================================
+
+def arrive():
+    """
+    Handles arrival of a new customer.
+    
+    Two possibilities:
+    1. Server busy → customer joins queue
+    2. Server idle → customer gets served immediately
+    """
+
+    global server_status, num_in_q, num_custs_delayed, total_of_delays
+
+    # Schedule NEXT ARRIVAL (always happens)
+    time_next_event[0] = sim_time + expon(mean_interarrival)
+
+    if server_status == BUSY:
+        # -------------------------------------------------
+        # CASE 1: Server is busy → customer must wait
+        # -------------------------------------------------
+        num_in_q += 1
+
+        # Safety check for overflow
+        if num_in_q > Q_LIMIT:
+            print(f"Error: Queue overflow at time {sim_time}")
+            exit(2)
+
+        # Store arrival time for delay calculation later
+        time_arrival.append(sim_time)
+
+    else:
+        # -------------------------------------------------
+        # CASE 2: Server is idle → immediate service
+        # -------------------------------------------------
+
+        delay = 0.0  # No waiting
+        total_of_delays += delay
+
+        num_custs_delayed += 1
+        server_status = BUSY
+
+        # Schedule departure for this customer
+        time_next_event[1] = sim_time + expon(mean_service)
+
+# =============================================================================
+# DEPARTURE EVENT FUNCTION
+# =============================================================================
+
+def depart():
+    """
+    Handles completion of service.
+    
+    Two possibilities:
+    1. Queue empty → server becomes idle
+    2. Queue not empty → next customer enters service
+    """
+
+    global server_status, num_in_q, num_custs_delayed, total_of_delays
+
+    if num_in_q == 0:
+        # -------------------------------------------------
+        # CASE 1: No customers waiting
+        # -------------------------------------------------
+        server_status = IDLE
+
+        # No future departure → disable it
+        time_next_event[1] = float('inf')
+
+    else:
+        # -------------------------------------------------
+        # CASE 2: Customers are waiting
+        # -------------------------------------------------
+
+        # Remove first customer from queue
+        num_in_q -= 1
+
+        # Get their arrival time (FIFO queue)
+        arrival_time = time_arrival.pop(0)
+
+        # Compute delay (IMPORTANT: done when service begins)
+        delay = sim_time - arrival_time
+        total_of_delays += delay
+
+        num_custs_delayed += 1
+
+        # Schedule next departure
+        time_next_event[1] = sim_time + expon(mean_service)
+
+# =============================================================================
+# REPORT FUNCTION
+# =============================================================================
+
+def report():
+    """
+    Computes final performance metrics.
+    
+    Uses accumulated values to compute averages.
+    """
+
+    print("-" * 40)
+    print("SINGLE-SERVER QUEUE SIMULATION REPORT")
+    print("-" * 40)
+
+    print(f"Avg delay in queue:     {total_of_delays / num_custs_delayed:.3f} mins")
+
+    print(f"Avg number in queue:    {area_num_in_q / sim_time:.3f}")
+
+    print(f"Server utilization:     {area_server_status / sim_time:.3f}")
+
+    print(f"Simulation ended at:    {sim_time:.3f} mins")
+    print("-" * 40)
+
+# =============================================================================
+# MAIN EXECUTION LOOP
+# =============================================================================
+
+if __name__ == "__main__":
+
+    # Step 1: Initialize system
+    initialize()
+
+    # Step 2: Run simulation until enough customers processed
+    while num_custs_delayed < num_delays_required:
+
+        # Jump to next event
+        timing()
+
+        # Update stats BEFORE changing system state
+        update_time_avg_stats()
+
+        # Execute event
+        if next_event_type == 1:
+            arrive()
+        elif next_event_type == 2:
+            depart()
+
+    # Step 3: Output results
+    report()
